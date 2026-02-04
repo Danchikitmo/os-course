@@ -10,6 +10,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
+
+#define STACK_SIZE (1024 * 1024)
 
 typedef struct {
     char **argv;
@@ -23,6 +26,10 @@ typedef struct {
 } vec_t;
 
 static int g_quiet = 0;
+
+struct child_ctx {
+    command_t *cmd;
+};
 
 static double elapsed_sec(struct timespec a, struct timespec b) {
     long sec = b.tv_sec - a.tv_sec;
@@ -102,7 +109,8 @@ static command_t *parse_commands(vec_t *tok, int *out_n, char **out_cmdline) {
         strcat(cmdline, tok->data[i]);
         if (i + 2 < tok->size) strcat(cmdline, " ");
     }
-    if (out_cmdline) *out_cmdline = cmdline; else free(cmdline);
+    if (out_cmdline) *out_cmdline = cmdline;
+    else free(cmdline);
 
     char **argv = NULL;
     int argc = 0;
@@ -159,6 +167,19 @@ static void free_commands(command_t *arr, int n) {
     free(arr);
 }
 
+static int child_fn(void *arg) {
+    struct child_ctx *ctx = (struct child_ctx *)arg;
+    command_t *cmd = ctx->cmd;
+
+    execvp(cmd->argv[0], cmd->argv);
+    if (errno == ENOENT) {
+        printf("Command not found\n");
+    } else {
+        perror("execvp");
+    }
+    _exit(127);
+}
+
 static int run_command(command_t *cmd, const char *cmdline, int *out_status) {
     if (cmd->argc == 0) {
         *out_status = 0;
@@ -180,43 +201,55 @@ static int run_command(command_t *cmd, const char *cmdline, int *out_status) {
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
+
+    void *stack = malloc(STACK_SIZE);
+    if (!stack) {
+        perror("malloc");
         *out_status = 1;
         return -1;
-    } else if (pid == 0) {
-        execvp(cmd->argv[0], cmd->argv);
-        perror("execvp");
-        _exit(127);
-    } else {
-        int status;
-        if (waitpid(pid, &status, 0) < 0) {
-            perror("waitpid");
-            *out_status = 1;
-            return -1;
-        }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double dt = elapsed_sec(t0, t1);
-        if (WIFEXITED(status)) {
-            int code = WEXITSTATUS(status);
-            if (!g_quiet) {
-                printf("exit=%d, time=%.6f s — %s\n", code, dt, cmdline);
-            } else if (code == 127) {
-                printf("Command not found\n");
-            }
-            *out_status = code;
-        } else if (WIFSIGNALED(status)) {
-            int sig = WTERMSIG(status);
-            if (!g_quiet) {
-                printf("signal=%d, time=%.6f s — %s\n", sig, dt, cmdline);
-            }
-            *out_status = 128 + sig;
-        } else {
-            *out_status = 1;
-        }
-        return 0;
     }
+    void *stack_top = (char *)stack + STACK_SIZE;
+
+    struct child_ctx ctx = { .cmd = cmd };
+
+    int flags = SIGCHLD;
+    pid_t pid = clone(child_fn, stack_top, flags, &ctx);
+    if (pid < 0) {
+        perror("clone");
+        free(stack);
+        *out_status = 1;
+        return -1;
+    }
+
+    int status;
+    if (waitpid(pid, &status, 0) < 0) {
+        perror("waitpid");
+        free(stack);
+        *out_status = 1;
+        return -1;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double dt = elapsed_sec(t0, t1);
+
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (!g_quiet) {
+            printf("exit=%d, time=%.6f s — %s\n", code, dt, cmdline);
+        }
+        *out_status = code;
+    } else if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        if (!g_quiet) {
+            printf("signal=%d, time=%.6f s — %s\n", sig, dt, cmdline);
+        }
+        *out_status = 128 + sig;
+    } else {
+        *out_status = 1;
+    }
+
+    free(stack);
+    return 0;
 }
 
 int main(void) {
@@ -259,7 +292,6 @@ int main(void) {
         }
 
         int last_status = 0;
-        (void)last_status;
         for (int i = 0; i < ncmd; ++i) {
             run_command(&arr[i], cmdline, &last_status);
         }
