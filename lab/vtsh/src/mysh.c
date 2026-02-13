@@ -252,7 +252,70 @@ static int run_command(command_t *cmd, const char *cmdline, int *out_status) {
     return 0;
 }
 
-int main(void) {
+static int run_proc_clone_mode(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s --proc-clone <program> [args...]\n", argv[0]);
+        return 2;
+    }
+
+    command_t cmd = {
+        .argv = &argv[2],
+        .argc = argc - 2
+    };
+
+    void *stack = malloc(STACK_SIZE);
+    if (!stack) {
+        perror("malloc");
+        return 1;
+    }
+    void *stack_top = (char *)stack + STACK_SIZE;
+
+    struct child_ctx ctx = { .cmd = &cmd };
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    int flags = SIGCHLD;
+    pid_t pid = clone(child_fn, stack_top, flags, &ctx);
+    if (pid < 0) {
+        perror("clone");
+        free(stack);
+        return 1;
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        perror("waitpid");
+        free(stack);
+        return 1;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double dt = elapsed_sec(t0, t1);
+
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        printf("clone: pid=%d exit=%d time=%.6f s\n", pid, code, dt);
+        free(stack);
+        return code;
+    }
+    if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        printf("clone: pid=%d signaled=%d time=%.6f s\n", pid, sig, dt);
+        free(stack);
+        return 128 + sig;
+    }
+
+    printf("clone: pid=%d status=0x%x time=%.6f s\n", pid, status, dt);
+    free(stack);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--proc-clone") == 0) {
+        return run_proc_clone_mode(argc, argv);
+    }
+
     g_quiet = !isatty(STDIN_FILENO);
 
     if (g_quiet) {
